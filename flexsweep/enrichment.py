@@ -536,7 +536,7 @@ def _run_one_chain(
         f"{', '.join(f'{n:,}' for n in stuck)} of up to {target:,} control genes). "
         f"The {n_candidates} control candidates cannot keep the factor means "
         f"within +-{tolerance:.0%} of the case means; lower --min_distance or raise "
-        "--tolerance."
+        "--tolerance (or --max_rep)."
     )
 
 

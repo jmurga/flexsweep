@@ -558,7 +558,9 @@ CLI reference
        Requires ``--recombination_map``.
    * - ``--min_rate FLOAT``
      - 0.0
-     - With ``--r_bins``, drop windows below this recombination rate (cM/Mb).
+     - With ``--r_bins``, drop windows below this recombination rate (cM/Mb) from the
+       recombination-bin table. No SNP is dropped: each SNP takes the bin of the
+       nearest kept window, so the normalized values change but not the rows.
    * - ``--K_truncation INT``
      - 10
      - K truncation for LASSI (number of HFS classes).
@@ -631,6 +633,8 @@ Examples:
         --nthreads 4
 
 
+.. _scan-python-api:
+
 Python API
 ----------
 
@@ -670,9 +674,9 @@ Python API
 
     # Joint DAF x recombination-rate normalization; r_bins computed beforehand
     # with `flexsweep recombination-bins` on the same VCFs and map
-    results = scan(
+    results_rbins = scan(
         "data/vcf/",
-        "results/YRI",
+        "results/YRI_rbins",
         stats=["ihs", "nsl"],
         recombination_map="decode",
         r_bins=[0.37, 0.55, 0.71, 0.87, 1.05, 1.26, 1.53, 1.88, 2.46, 6.10],
@@ -680,9 +684,9 @@ Python API
     )
 
     # Per-stat parameter overrides via config dict
-    results = scan(
+    results_cfg = scan(
         "data/vcf/",
-        "results/YRI",
+        "results/YRI_cfg",
         stats=["raisd", "hscan"],
         config={
             "raisd":  {"window_size": 100},
@@ -779,7 +783,8 @@ one bp axis, so ``yri.ihs.svg`` and ``yri.raisd.svg`` line up. ``--pvalue`` plot
 
 In Python, ``plot_scan`` from ``flexsweep.utils`` takes the same choices
 (``multi``, ``split_chr``) and also draws regional zoom plots, directly from
-``scan()`` output or saved TSV files.
+``scan()`` output or saved TSV files. The examples use ``results`` from the basic scan
+in :ref:`the Python API section <scan-python-api>` (ihs, nsl, h12, raisd).
 
 **Genome-wide plot:**
 

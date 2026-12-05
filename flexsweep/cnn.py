@@ -246,6 +246,10 @@ class CNN:
         Latest prediction table produced by :meth:`train` or :meth:`predict*`.
     """
 
+    #: Version of the DANN input layout, recorded in ``features_da.json`` of DANN models.
+    #: 2 (flexsweep 2.0.2): cell ``[w, c, s]`` holds ``{stat_s}_{window_w}_{center_c}``.
+    DANN_LAYOUT = 2
+
     def __init__(
         self,
         train_data=None,
@@ -283,6 +287,11 @@ class CNN:
             If True, fit a `Normalization` layer on training features.
         model : tf.keras.Model | str | None
             Prebuilt Keras model or path to a saved model.
+        num_stats, center, step, windows :
+            Not used by the supervised CNN: it reads the window/center geometry from
+            the ``{stat}_{window}_{center}`` column names. The DANN uses only the
+            number of windows and of centers they imply to shape its input, so there
+            they must match the feature vectors.
         seed : int | None, default=None
             Seed for Python, NumPy and TensorFlow (``tf.keras.utils.set_random_seed``),
             data splits, subsampling and DANN batch shuffles. GPU kernels may still be
@@ -290,8 +299,8 @@ class CNN:
 
         Notes
         -----
-        Defaults assume 11 statistics × 5 windows × 21 centers
-        organized in column names like: ``{stat}_{window}_{center}``.
+        ``output_folder`` is created if missing. Feature columns are named
+        ``{stat}_{window}_{center}``.
         """
         # self.sweep_data = sweep_data
         self.normalize = normalize
@@ -299,6 +308,8 @@ class CNN:
         self.predict_data = predict_data
         self.test_train_data = None
         self.output_folder = output_folder
+        if output_folder is not None:
+            os.makedirs(output_folder, exist_ok=True)
         self.output_prediction = "predictions.txt"
         self.num_stats = 24
         self.center = np.arange(center[0] + step // 2, center[1], step)
@@ -1652,19 +1663,62 @@ class CNN:
         """Record the statistic order and (window, center) positions used in training."""
         self._layout = {"stats": list(stats), "keys": [list(k) for k in keys]}
 
-    def _save_layout(self, model_path: str) -> None:
-        """Write the training layout as ``features.json`` next to the saved model."""
+    @staticmethod
+    def _layout_file(dann: bool) -> str:
+        """Name of the layout file saved next to a model: CNN and DANN models keep their
+        own, so that both can be trained into one folder."""
+        return "features_da.json" if dann else "features.json"
+
+    def _save_layout(self, model_path: str, dann: bool = False) -> None:
+        """Write the training layout next to the saved model, as ``features.json`` for a
+        CNN and ``features_da.json`` for a DANN.
+
+        DANN models also record ``dann_layout`` (:attr:`DANN_LAYOUT`), the version of
+        their input layout, so that predict_da can refuse models with an older one.
+        """
         if getattr(self, "_layout", None) is not None:
             folder = os.path.dirname(model_path) or "."
-            with open(os.path.join(folder, "features.json"), "w") as f:
-                json.dump(self._layout, f)
+            layout = dict(self._layout, dann_layout=self.DANN_LAYOUT) if dann else self._layout
+            with open(os.path.join(folder, self._layout_file(dann)), "w") as f:
+                json.dump(layout, f)
 
-    def _check_layout(self, stats: list[str], keys: list, data: str) -> None:
+    def _check_dann_model(self) -> None:
+        """Refuse a saved DANN model whose input layout is older than :attr:`DANN_LAYOUT`.
+
+        flexsweep 2.0.1 and earlier reshaped the statistic-major feature columns
+        straight into ``(windows, centers, statistics)``, so its DANN models read each
+        statistic from the wrong cells. A model trained in this session is not checked.
+
+        Raises
+        ------
+        ValueError
+            If ``features_da.json`` next to the model is missing or has no current
+            ``dann_layout``. flexsweep 2.0.1 saved DANN layouts as ``features.json``
+            without ``dann_layout``.
+        """
+        if not isinstance(self.model, str):
+            return
+        path = os.path.join(os.path.dirname(self.model) or ".", self._layout_file(True))
+        found = None
+        if os.path.isfile(path):
+            with open(path) as f:
+                found = json.load(f).get("dann_layout")
+        if found != self.DANN_LAYOUT:
+            raise ValueError(
+                f"{self.model}: no features_da.json with the current DANN input layout "
+                "next to it, so this is a DANN model from flexsweep 2.0.1 or earlier, whose "
+                "DANN input put statistics and positions in the wrong cells (or its "
+                "features_da.json was removed). Retrain it with this version "
+                "(flexsweep dann --source_data ... --target_data ...)."
+            )
+
+    def _check_layout(self, stats: list[str], keys: list, data: str, dann: bool = False) -> None:
         """
         Require ``data`` to have the statistic order and (window, center) positions the
-        model was trained on. The reference is ``features.json`` next to a model given
-        as a path, otherwise the layout of the training run in this session. Models
-        saved without ``features.json`` are not checked.
+        model was trained on. The reference is the layout file next to a model given as
+        a path (``features.json``, or ``features_da.json`` with ``dann=True``), otherwise
+        the layout of the training run in this session. Models saved without that file
+        are not checked (DANN models without it are refused by :meth:`_check_dann_model`).
 
         Raises
         ------
@@ -1672,7 +1726,7 @@ class CNN:
             If the statistics or their positions differ (names or order).
         """
         if isinstance(self.model, str):
-            path = os.path.join(os.path.dirname(self.model) or ".", "features.json")
+            path = os.path.join(os.path.dirname(self.model) or ".", self._layout_file(dann))
             if not os.path.isfile(path):
                 return
             with open(path) as f:
@@ -1681,6 +1735,7 @@ class CNN:
             ref, source = getattr(self, "_layout", None), "the training data"
             if ref is None:
                 return
+        ref = {"stats": ref["stats"], "keys": ref["keys"]}
         got = {"stats": list(stats), "keys": [list(k) for k in keys]}
         if got != ref:
             what = "statistics" if got["stats"] != ref["stats"] else "window/center columns"
@@ -1689,6 +1744,43 @@ class CNN:
                 "Compute the feature vectors with the training geometry "
                 "(e.g. fvs-vcf --geometry_from) and the same statistics."
             )
+
+    def _dann_tensor(self, blocks: list, keys: list) -> np.ndarray:
+        """
+        DANN input ``(N, W, C, S)`` from the per-statistic blocks of :meth:`_stat_blocks`.
+
+        Cell ``[n, w, c, s]`` holds column ``{stat_s}_{windows[w]}_{center[c]}``, with
+        windows and centers the sorted unique values of the column names, so the
+        geometry comes from the data. Sets :attr:`windows` and :attr:`center`.
+
+        Raises
+        ------
+        ValueError
+            If the (window, center) pairs are not a full grid (every window at every
+            center), which the DANN image needs.
+        """
+        wins = np.unique([w for w, _ in keys])
+        cens = np.unique([c for _, c in keys])
+        if len(set(keys)) != len(keys) or len(keys) != wins.size * cens.size:
+            raise ValueError(
+                f"the DANN needs every window at every center, but the feature vectors "
+                f"have {len(keys)} (window, center) columns for {wins.size} windows and "
+                f"{cens.size} centers; use a rectangular geometry (--windows with "
+                "--centers or --step) for the DANN."
+            )
+        self.windows, self.center = wins, cens
+        X = np.stack([b.to_numpy() for b in blocks], axis=-1)  # (N, P, S), file order
+        T = np.empty((X.shape[0], wins.size, cens.size, X.shape[2]), dtype=np.float32)
+        wi = np.searchsorted(wins, [w for w, _ in keys])
+        ci = np.searchsorted(cens, [c for _, c in keys])
+        T[:, wi, ci, :] = X
+        return T
+
+    @staticmethod
+    def _stat_major(X: np.ndarray) -> np.ndarray:
+        """``(N, W, C, S)`` -> ``(N, S, W*C, 1)`` for the ``*_da_f`` models."""
+        n, w, c, s = X.shape
+        return np.ascontiguousarray(X.transpose(0, 3, 1, 2)).reshape(n, s, w * c, 1)
 
     def _select_stats_matrix(self, df: pl.DataFrame, stats: list[str]):
         # Standardize model: anything not 'neutral' -> 'sweep'
@@ -1701,16 +1793,9 @@ class CNN:
 
         blocks, self.feature_keys = self._stat_blocks(df, stats)
 
-        X = pl.concat(blocks, how="horizontal")
         y = (df["model"] != "neutral").cast(pl.Int8).to_numpy().astype(np.float32)
         params = df.select("iter", "s", "t", "f_i", "f_t", "model")
-
-        N = df.height
-        X = (
-            X.to_numpy()
-            .reshape(N, self.windows.size, self.center.size, len(stats))
-            .astype(np.float32)
-        )
+        X = self._dann_tensor(blocks, self.feature_keys)
 
         return X, y, params
 
@@ -2244,43 +2329,11 @@ class CNN:
             self.load_da_data(_stats=_stats)
         dd = self.da_data
 
-        dd["src_neutral_tr"] = dd["src_neutral_tr"].reshape(
-            dd["src_neutral_tr"].shape[0],
-            self.windows.size * self.center.size,
-            self.num_stats,
-            1,
-        )
-        dd["src_sweep_tr"] = dd["src_sweep_tr"].reshape(
-            dd["src_sweep_tr"].shape[0],
-            self.windows.size * self.center.size,
-            self.num_stats,
-            1,
-        )
-        dd["val_X"] = dd["val_X"].reshape(
-            dd["val_X"].shape[0],
-            self.num_stats,
-            self.windows.size * self.center.size,
-            1,
-        )
-        dd["test_data"][0] = dd["test_data"][0].reshape(
-            dd["test_data"][0].shape[0],
-            self.num_stats,
-            self.windows.size * self.center.size,
-            1,
-        )
-        dd["X_tgt"] = dd["X_tgt"].reshape(
-            dd["X_tgt"].shape[0],
-            self.num_stats,
-            self.windows.size * self.center.size,
-            1,
-        )
-
-        dd["val_X"] = dd["val_X"].reshape(
-            dd["val_X"].shape[0],
-            self.num_stats,
-            self.windows.size * self.center.size,
-            1,
-        )
+        # (N, W, C, S) -> (N, S, W*C, 1), the same for every array (the source arrays
+        # were reshaped to (N, W*C, S, 1) before, unlike the others)
+        for k in ("src_neutral_tr", "src_sweep_tr", "val_X", "X_tgt"):
+            dd[k] = self._stat_major(dd[k])
+        dd["test_data"][0] = self._stat_major(dd["test_data"][0])
 
         if preprocess:
             X_src_tr = np.vstack([dd["src_neutral_tr"], dd["src_sweep_tr"]])
@@ -2392,7 +2445,7 @@ class CNN:
         self.model = model
         if self.output_folder:
             model.save(f"{self.output_folder}/model_da.keras")
-            self._save_layout(f"{self.output_folder}/model_da.keras")
+            self._save_layout(f"{self.output_folder}/model_da.keras", dann=True)
 
         # quick eval on held-out source test for the plots you already have wired
         X_test, Y_test, X_test_params = dd["test_data"]
@@ -2636,7 +2689,7 @@ class CNN:
         self.model = model
         if self.output_folder:
             model.save(f"{self.output_folder}/model_da.keras")
-            self._save_layout(f"{self.output_folder}/model_da.keras")
+            self._save_layout(f"{self.output_folder}/model_da.keras", dann=True)
             self.history.write_csv(f"{self.output_folder}/history_da.txt")
 
         # quick eval on held-out source test for the plots you already have wired
@@ -2837,7 +2890,7 @@ class CNN:
         self.model = model
         if self.output_folder:
             model.save(f"{self.output_folder}/model_da.keras")
-            self._save_layout(f"{self.output_folder}/model_da.keras")
+            self._save_layout(f"{self.output_folder}/model_da.keras", dann=True)
 
         X_test, Y_test, X_test_params = dd["test_data"]
         out = model.predict(X_test, verbose=0, batch_size=32)
@@ -2901,7 +2954,7 @@ class CNN:
         - Output ``prob_sweep`` is the classifier sigmoid; ``prob_neutral=1-prob_sweep``.
         """
         assert self.model is not None, "Call train_da() first"
-
+        self._check_dann_model()
         tf = self.check_tf()
         if _stats is None:
             _stats = [
@@ -2970,32 +3023,11 @@ class CNN:
         self.num_stats = len(stats)
 
         test_stats, keys = self._stat_blocks(df_test, stats)
-        self._check_layout(stats, keys, self._data_label(self.predict_data))
-
-        X_test = pl.concat(test_stats, how="horizontal")
+        self._check_layout(stats, keys, self._data_label(self.predict_data), dann=True)
 
         test_X_params = df_test.select("model", "iter", "s", "f_i", "f_t", "t")
 
-        test_X = (
-            X_test.select(X_test)
-            .to_numpy()
-            .reshape(
-                X_test.shape[0],
-                self.num_stats,
-                self.windows.size * self.center.size,
-                1,
-            )
-        )
-        test_X = (
-            X_test.select(X_test)
-            .to_numpy()
-            .reshape(
-                X_test.shape[0],
-                self.windows.size,
-                self.center.size,
-                self.num_stats,
-            )
-        )
+        test_X = self._dann_tensor(test_stats, keys)
 
         if preprocess:
             self.mean = test_X.mean(axis=(0, 1, 2), keepdims=False)
@@ -3084,7 +3116,7 @@ class CNN:
         - Output ``prob_sweep`` is the classifier sigmoid; ``prob_neutral=1-prob_sweep``.
         """
         assert self.model is not None, "Call train_da() first"
-
+        self._check_dann_model()
         tf = self.check_tf()
         if _stats is None:
             _stats = [
@@ -3151,22 +3183,11 @@ class CNN:
             stats = stats + _stats
 
         test_stats, keys = self._stat_blocks(df_test, stats)
-        self._check_layout(stats, keys, self._data_label(self.predict_data))
-
-        X_test = pl.concat(test_stats, how="horizontal")
+        self._check_layout(stats, keys, self._data_label(self.predict_data), dann=True)
 
         test_X_params = df_test.select("model", "iter", "s", "f_i", "f_t", "t")
 
-        test_X = (
-            X_test.select(X_test)
-            .to_numpy()
-            .reshape(
-                X_test.shape[0],
-                self.num_stats,
-                self.windows.size * self.center.size,
-                1,
-            )
-        )
+        test_X = self._stat_major(self._dann_tensor(test_stats, keys))
 
         if preprocess:
             self.mean = test_X.mean(axis=(0, 1, 2), keepdims=False)

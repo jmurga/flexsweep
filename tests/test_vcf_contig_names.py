@@ -440,7 +440,7 @@ def test_recombination_bins_any_name_gives_same_bins(tmp_path, name):
 def test_recombination_bins_rejects_two_vcfs_for_one_contig(tmp_path):
     res = _recombination_bins(tmp_path, "SUPER__1", files=("a.vcf.gz", "b.vcf.gz"))
     assert res.exit_code != 0
-    assert "both hold contig SUPER__1" in str(res.exception)
+    assert "both hold contig SUPER__1" in res.output
 
 
 def test_scan_plot_help_describes_real_names():

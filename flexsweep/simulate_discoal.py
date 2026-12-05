@@ -14,19 +14,29 @@ _DISCOAL_BIN_NAME = "discoal"
 
 
 def _find_discoal(binary=None):
-    """Locate the discoal binary. Priority: explicit path → env var → bundled data/ → PATH."""
+    """Locate the discoal binary. Priority: explicit path -> env var -> bundled data/ -> PATH.
+
+    Paths are returned absolute: ``subprocess`` looks a bare name such as
+    ``discoal_copy`` (what ``Path("./discoal_copy")`` prints as) up on ``PATH``, not in
+    the working directory. An explicit path other than the bundled binary that is not an
+    executable file raises instead of silently falling back.
+    """
+    bundled = Path(__file__).resolve().parent / "data" / _DISCOAL_BIN_NAME
     if binary:
-        p = Path(binary)
+        p = Path(binary).expanduser()
         if p.is_file() and os.access(p, os.X_OK):
-            return p
+            return p.resolve()
+        if p.resolve() != bundled:
+            raise FileNotFoundError(
+                f"discoal_path {str(binary)!r} is not an executable file"
+            )
 
     env_bin = os.environ.get("FLEXSWEEP_DISCOAL_BIN")
     if env_bin:
-        p = Path(env_bin)
+        p = Path(env_bin).expanduser()
         if p.is_file() and os.access(p, os.X_OK):
-            return p
+            return p.resolve()
 
-    bundled = Path(__file__).resolve().parent / "data" / _DISCOAL_BIN_NAME
     if bundled.is_file() and os.access(bundled, os.X_OK):
         return bundled
 
@@ -300,6 +310,7 @@ class Simulator:
         ):
             if spec.get("dist") == "fixed" and "value" not in spec:
                 raise ValueError(f"{name}: 'fixed' needs a 'value' key, e.g. {{'dist': 'fixed', 'value': 1e-8}}")
+        self._validate()
 
         os.makedirs(self.output_folder, exist_ok=True)
         os.makedirs(self.output_folder + "/sweep/", exist_ok=True)
@@ -308,6 +319,69 @@ class Simulator:
         discoal_demes = self.read_demes()
 
         return discoal_demes
+
+    def _validate(self):
+        """Raise ValueError, naming the CLI option, for values discoal cannot run.
+
+        discoal hangs on a negative recombination rate and fails on frequencies outside
+        [0, 1]; numpy fails on reversed ranges. Checked before any draw or folder.
+        """
+
+        def bad(name, msg, value):
+            raise ValueError(f"{name} (--{name}): {msg}, got {value!r}")
+
+        def as_range(v):
+            return [float(u) for u in v] if isinstance(v, (list, tuple, np.ndarray)) else [float(v)]
+
+        if int(self.sample_size) < 2:
+            bad("sample_size", "needs at least 2 haplotypes", self.sample_size)
+        if self.num_simulations < 1:
+            bad("num_simulations", "must be at least 1", self.num_simulations)
+        if self.locus_length < 1:
+            bad("locus_length", "must be at least 1 bp", self.locus_length)
+        if int(self.nthreads) < 1:
+            bad("nthreads", "must be at least 1", self.nthreads)
+
+        for name, spec in (
+            ("mutation_rate", self.mutation_rate),
+            ("recombination_rate", self.recombination_rate),
+        ):
+            values = {k: float(v) for k, v in spec.items() if k != "dist"}
+            if any(v < 0 for k, v in values.items() if k != "std"):
+                bad(name, "rates must be >= 0 per bp per generation", spec)
+            if "std" in values and values["std"] <= 0:
+                bad(name, "std must be > 0", spec)
+            if "min" in values and "max" in values and values["min"] > values["max"]:
+                bad(name, "needs min <= max", spec)
+
+        for name, v, lo, hi, lo_open, hi_open in (
+            ("saf", self.f_i, 0.0, 1.0, False, True),
+            ("eaf", self.f_t, 0.0, 1.0, True, False),
+            ("x", self.x, 0.0, 1.0, False, False),
+        ):
+            r = as_range(v)
+            ok_lo = r[0] > lo if lo_open else r[0] >= lo
+            ok_hi = r[-1] < hi if hi_open else r[-1] <= hi
+            if not (ok_lo and ok_hi and r[0] <= r[-1]):
+                rng = f"{'(' if lo_open else '['}{lo:g}, {hi:g}{')' if hi_open else ']'}"
+                bad(name, f"needs min <= max within {rng}", v)
+        # saf and eaf are drawn independently for soft incomplete sweeps, which exist only
+        # when fixed_ratio < 1 (complete sweeps end at frequency 1 whatever --eaf says)
+        if float(self.fixed_ratio) < 1 and as_range(self.f_i)[-1] > as_range(self.f_t)[0]:
+            bad(
+                "saf",
+                f"max must not exceed the eaf min ({as_range(self.f_t)[0]:g}) when "
+                "--fixed_ratio < 1",
+                self.f_i,
+            )
+        r = as_range(self.s)
+        if not (0 <= r[0] <= r[-1] and r[-1] > 0):
+            bad("s", "needs 0 <= min <= max and max > 0", self.s)
+        r = as_range(self.time)
+        if not 0 <= r[0] <= r[-1]:
+            bad("time", "needs 0 <= min <= max generations", self.time)
+        if not 0 <= float(self.fixed_ratio) <= 1:
+            bad("fixed_ratio", "must be in [0, 1]", self.fixed_ratio)
 
     def read_demes(self):
         """
@@ -678,13 +752,26 @@ class Simulator:
             discoal_job += f" -d {seeds[0]} {seeds[1]}"
 
         output_file = self.output_folder + "/neutral/neutral_" + str(_iter) + ".ms.gz"
+        return self._run_discoal(discoal_job, output_file)
 
-        with gzip.GzipFile(output_file, "wb", mtime=0) as output:
-            result = subprocess.run(
-                discoal_job.split(), stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    @staticmethod
+    def _run_discoal(discoal_job: str, output_file: str) -> str:
+        """Run one discoal command and gzip its stdout to ``output_file``.
+
+        Raises RuntimeError with discoal's stderr when it exits non-zero or prints
+        nothing, instead of leaving an empty ``.ms.gz`` behind.
+        """
+        result = subprocess.run(
+            discoal_job.split(), stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        if result.returncode != 0 or not result.stdout:
+            err = result.stderr.decode(errors="replace").strip()[-500:]
+            raise RuntimeError(
+                f"discoal failed (exit {result.returncode}) for {output_file}: "
+                f"{err or 'no output'}\ncommand: {discoal_job}"
             )
+        with gzip.GzipFile(output_file, "wb", mtime=0) as output:
             output.write(result.stdout)
-
         return output_file
 
     def sweep(
@@ -755,13 +842,7 @@ class Simulator:
             discoal_job += f" -d {seeds[0]} {seeds[1]}"
 
         output_file = self.output_folder + "/sweep/sweep_" + str(_iter) + ".ms.gz"
-        with gzip.GzipFile(output_file, "wb", mtime=0) as output:
-            result = subprocess.run(
-                discoal_job.split(), stdout=subprocess.PIPE, stderr=subprocess.PIPE
-            )
-            output.write(result.stdout)
-
-        return output_file
+        return self._run_discoal(discoal_job, output_file)
 
     def simulate_batch(self):
         """

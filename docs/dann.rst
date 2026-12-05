@@ -183,8 +183,10 @@ Options
      - Early stopping and maximum epochs (Python only).
    * - ``--center``, ``--windows``, ``--step``
      - ``center``, ``windows``, ``step``
-     - as ``cnn``
-     - Feature-vector geometry (see :doc:`cnn`).
+     -
+     - Ignored, kept for old scripts (the CLI warns when they are given): the DANN
+       reads the windows and centers from the column names. Its input image needs
+       every window at every center.
    * - ``--preprocess``
      - ``preprocess``
      - off
@@ -199,7 +201,11 @@ The default statistic set is the 24 statistics listed in ``CNN.train_da``.
 Output
 ------
 
-* ``model_da.keras``: trained model;
+* ``model_da.keras``: trained model, with ``features_da.json`` (statistics, positions
+  and input-layout version) next to it. A CNN trained into the same folder writes its own
+  ``features.json`` and leaves the DANN files alone. DANN models saved by flexsweep 2.0.1
+  or earlier built their input image with statistics and positions in the wrong cells;
+  ``predict_da`` refuses them with a message to retrain;
 * ``calibration.json``: Platt scaling fitted on the held-out simulated test set and
   applied by ``predict_da``; it is learned on simulations only;
 * ``<name>_da_predictions.txt``: predictions on ``--target_data``, with the same

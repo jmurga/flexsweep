@@ -201,7 +201,9 @@ Half of the sweep replicates are **hard** sweeps, from a new mutation
      - ``--eaf``
 
 Raise ``--fixed_ratio`` if you expect mostly complete sweeps; ``--fixed_ratio 1`` gives
-complete sweeps only and ``0`` incomplete sweeps only. The CNN is trained on two labels,
+complete sweeps only and ``0`` incomplete sweeps only. Soft incomplete sweeps draw
+:math:`f_i` and :math:`f_t` independently, so with ``--fixed_ratio`` below 1 the ``--saf``
+maximum must not exceed the ``--eaf`` minimum. The CNN is trained on two labels,
 neutral and sweep; the classes only describe how varied the sweep set is.
 
 .. note::
@@ -297,7 +299,8 @@ The wheel ships a precompiled discoal for x86-64 Linux (``flexsweep/data/discoal
 exposed as ``flexsweep.DISCOAL``). The simulator uses the first executable it finds in
 this order:
 
-1. ``--discoal_path`` (``discoal_path=`` in Python);
+1. ``--discoal_path`` (``discoal_path=`` in Python), absolute or relative to the
+   working directory; a path that is not an executable file is an error;
 2. the ``FLEXSWEEP_DISCOAL_BIN`` environment variable;
 3. the bundled binary;
 4. ``discoal`` on your ``PATH``.
@@ -314,7 +317,8 @@ Output
 
     yri_sims/
         params.txt.gz         one row per replicate: iter, mu, r, eaf, saf, s, t, pos,
-                              model (neutral or sweep), seed1, seed2
+                              model (neutral or sweep), seed1, seed2; pos is the
+                              sweep position as a fraction of the locus (--x)
         neutral/neutral_<iter>.ms.gz
         sweep/sweep_<iter>.ms.gz
 
@@ -322,3 +326,8 @@ Neutral rows have ``s = t = eaf = saf = 0``. ``--seed`` seeds the parameter draw
 every discoal replicate (``-d seed1 seed2``). The per-replicate seeds are written to
 ``params.txt.gz`` even without ``--seed``, so any single replicate can be re-run
 exactly, and two runs with the same seed give identical output.
+
+Values discoal cannot simulate (a negative rate, a frequency outside [0, 1], a
+reversed ``min,max`` range, fewer than 2 haplotypes) are rejected before any
+replicate runs, naming the option. A replicate that discoal fails to simulate stops
+the run with discoal's error message instead of leaving an empty ``.ms.gz``.

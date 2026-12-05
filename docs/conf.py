@@ -13,8 +13,8 @@ project = "Flex-sweep"
 copyright = "2025, Jesús Murga-Moreno"
 author = "Jesús Murga-Moreno, David Enard"
 
-version = "2.0.1"
-release = "2.0.1"
+version = "2.0.2"
+release = "2.0.2"
 
 
 sys.path.insert(0, os.path.abspath(".."))
@@ -42,7 +42,7 @@ napoleon_use_rtype = False
 # here (Read the Docs builds without a Rust toolchain or GPU wheels). Mocking
 # `flexsweep.cnn` itself would turn every autodoc directive pointing into it
 # (e.g. `flexsweep.cnn.CNN` in api.rst) into an empty stub.
-autodoc_mock_imports = ["tensorflow", "flexsweep.polarize", "polars_bio", "ngboost", "tbb"]
+autodoc_mock_imports = ["tensorflow", "flexsweep.polarize", "polars_bio"]
 
 templates_path = ["_templates"]
 exclude_patterns = ["_build", "Thumbs.db", ".DS_Store", "cms.rst"]

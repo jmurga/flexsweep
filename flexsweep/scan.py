@@ -573,10 +573,21 @@ def _snp_cm_mb(positions: np.ndarray, rec_map: np.ndarray) -> np.ndarray:
 
 
 def _parse_breaks_from_rbins(df_r_bins):
-    # expects categorical interval strings like "(a, b]"
-    uniq = df_r_bins["r_bins"].unique().sort()
-    breaks = [float(re.search(r",\s*([0-9.]+)\]$", s).group(1)) for s in uniq]
-    return breaks
+    """Sorted finite edges of the interval labels ``"(a, b]"`` in ``r_bins``.
+
+    Both ends of every label present are kept, so ``cut`` with these edges gives every
+    value already in the table its original label. ``-inf`` and ``inf`` are implicit in
+    ``cut`` and dropped (the top bin of ``cut`` is ``"(x, inf]"``). A break is lost only
+    when both bins next to it are absent; no window value lies in either, so the bins of
+    the windows do not change.
+    """
+    edges = set()
+    for s in df_r_bins["r_bins"].cast(pl.Utf8).drop_nulls().unique().to_list():
+        m = re.match(r"^\(\s*([^,]+?)\s*,\s*([^\]]+?)\s*\]$", s)
+        if m is None:
+            raise ValueError(f"r_bins label {s!r} is not an interval '(a, b]'")
+        edges.update(v for v in map(float, m.groups()) if np.isfinite(v))
+    return sorted(edges)
 
 
 def snps_to_r_bins(
@@ -1913,11 +1924,16 @@ def scan(
                 for region_idx, (lo, hi) in enumerate(
                     _region_bounds(position_masked, region_size_bp)
                 ):
-                    mask = (position_masked >= lo) & (position_masked < hi)
-                    if mask.sum() >= 300:
+                    # not `mask`: that name holds this chromosome's accessibility
+                    # mask, used by the window stats that follow
+                    in_region = (position_masked >= lo) & (position_masked < hi)
+                    if in_region.sum() >= 300:
                         all_tasks.append(
                             delayed(_run_isafe_region)(
-                                hap_int[mask], position_masked[mask], ac[mask], params
+                                hap_int[in_region],
+                                position_masked[in_region],
+                                ac[in_region],
+                                params,
                             )
                         )
                         all_labels.append(("isafe", chrom, region_idx))
@@ -1947,6 +1963,7 @@ def scan(
                         f"'step' are missing from STAT_REGISTRY default_params."
                     )
                 all_windows = list(_get_windows(position_masked, params))
+                n_full = len(all_windows)
                 if mask is not None or stat_key in _PER_BP:
                     lens = [
                         _window_lengths(position_masked, i, j, c, params, mask)
@@ -1967,11 +1984,17 @@ def scan(
                             (i, j, c, acc) for (i, j, c), (acc, _) in zip(all_windows, lens)
                         ]
                 if not all_windows:
-                    span = int(position_masked[-1] - position_masked[0])
-                    warnings.warn(
-                        f"{stat_key}: chromosome {chrom} has no full window "
-                        f"(SNP span {span} bp, params {params}); skipped."
-                    )
+                    if n_full:
+                        warnings.warn(
+                            f"{stat_key}: chromosome {chrom}: all {n_full} windows are "
+                            f"below {min_accessible:.0%} accessible; skipped."
+                        )
+                    else:
+                        span = int(position_masked[-1] - position_masked[0])
+                        warnings.warn(
+                            f"{stat_key}: chromosome {chrom} has no full window "
+                            f"(SNP span {span} bp, params {params}); skipped."
+                        )
                     continue
                 chunk_size = max(1, ceil(len(all_windows) / nthreads))
                 for batch_idx, start in enumerate(
@@ -2089,6 +2112,10 @@ def scan(
     results["params"] = df_params
     for stat_key in stats:
         if not raw_per_stat[stat_key]:
+            warnings.warn(
+                f"{stat_key}: no rows on any chromosome (see the warnings above); "
+                f"{out_prefix}.{stat_key}.txt not written."
+            )
             continue
 
         defn = STAT_REGISTRY[stat_key]

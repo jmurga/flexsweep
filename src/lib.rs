@@ -1,5 +1,5 @@
 use pyo3::prelude::*;
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use tracing_subscriber::{fmt, EnvFilter, prelude::*};
 
 mod maf;
@@ -18,7 +18,6 @@ use est_sfs::{
     base_to_index, base_to_states, fit_substitution_model, fit_usfs_minor_count,
     parsimony_ancestral, posterior_ancestral_per_site,
 };
-use rand::Rng;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -76,6 +75,10 @@ struct PolarizeArgs {
     /// Output VCF path
     #[arg(short, long, value_name = "output.vcf.gz")]
     output: Option<PathBuf>,
+
+    /// Seed of the random starts of the model fit (fixed, so reruns are identical)
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
 }
 
 #[derive(Parser)]
@@ -729,6 +732,24 @@ fn run_polarize(args: PolarizeArgs) -> Result<(), Box<dyn std::error::Error>> {
         species_index.insert(name.clone(), i);
     }
 
+    // An outgroup the MAF does not contain would be missing at every site; it is
+    // almost always a typo, so stop instead of polarizing without it.
+    let missing: Vec<&str> = outgroup_names
+        .iter()
+        .filter(|n| !species_index.contains_key(n.as_str()))
+        .map(|n| n.as_str())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "outgroup(s) not found in MAF {}: {}. Species in the MAF: {}{}",
+            args.maf.display(),
+            missing.join(", "),
+            species_names.iter().take(12).cloned().collect::<Vec<_>>().join(", "),
+            if species_names.len() > 12 { ", ..." } else { "" }
+        )
+        .into());
+    }
+
     let mut outgroup_index: HashMap<String, usize> = HashMap::new();
     for (i, name) in outgroup_names.iter().enumerate() {
         outgroup_index.insert(name.clone(), i);
@@ -836,6 +857,7 @@ fn run_polarize(args: PolarizeArgs) -> Result<(), Box<dyn std::error::Error>> {
             &outgroup_index,
             method,
             args.nrandom,
+            args.seed,
             total_variants,
             report_every,
         )?,
@@ -1011,6 +1033,7 @@ fn run_model_based(
     outgroup_index: &HashMap<String, usize>,
     method: PolarizationMethod,
     nrandom: usize,
+    seed: u64,
     total_variants: usize,
     report_every: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1193,8 +1216,21 @@ fn run_model_based(
 
     let total_pol_time = Instant::now();
 
+    // HashMap iteration order is random per process. Sort the configurations so the
+    // likelihood sums always run in one order: otherwise reruns of the same input gave
+    // different fitted rates, p_anc and, at a few sites, REF/ALT calls.
+    let mut entries: Vec<_> = collected.configs.iter().collect();
+    entries.sort_unstable_by_key(|(k, _)| {
+        (
+            k.major as u8,
+            k.minor as u8,
+            k.n_major,
+            k.n_total,
+            k.outgroups.iter().map(|b| *b as u8).collect::<Vec<u8>>(),
+        )
+    });
     let mut variant_configs: Vec<ConfigRow> = Vec::with_capacity(collected.configs.len());
-    for (k, m) in collected.configs.iter() {
+    for (k, m) in entries {
         let minor_state: i16 = if k.n_major == k.n_total {
             -1
         } else {
@@ -1216,7 +1252,8 @@ fn run_model_based(
     }
 
     let total_time = Instant::now();
-    let seed: u64 = rand::rng().random();
+    // A fixed seed: an entropy seed made the fitted rates, p_anc and even a few
+    // REF/ALT calls differ between reruns of the same input.
     let fit = fit_substitution_model(variant_configs.clone(), n_outgroup, method, nrandom, seed)
         .expect("Stage 1 fit failed");
 
@@ -1850,6 +1887,7 @@ fn run_split_maf(args: SplitMafArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut block_lines: Vec<String> = Vec::new();
     let mut saw_block = false;
     let mut blocks_written = 0;
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     info!("Splitting MAF, filtering for contig: {}", args.contig);
 
@@ -1882,7 +1920,7 @@ fn run_split_maf(args: SplitMafArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if is_block_start && !block_lines.is_empty() {
-            if process_split_block(&block_lines, &args.contig, &mut *writer)? {
+            if process_split_block(&block_lines, &args.contig, &mut *writer, &mut seen)? {
                 blocks_written += 1;
             }
             block_lines.clear();
@@ -1890,7 +1928,7 @@ fn run_split_maf(args: SplitMafArgs) -> Result<(), Box<dyn std::error::Error>> {
         } else if is_blank {
             if !block_lines.is_empty() {
                 block_lines.push(line.clone());
-                if process_split_block(&block_lines, &args.contig, &mut *writer)? {
+                if process_split_block(&block_lines, &args.contig, &mut *writer, &mut seen)? {
                     blocks_written += 1;
                 }
                 block_lines.clear();
@@ -1902,9 +1940,23 @@ fn run_split_maf(args: SplitMafArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     // Process the final block if the file didn't end with a blank line
     if !block_lines.is_empty() {
-        if process_split_block(&block_lines, &args.contig, &mut *writer)? {
+        if process_split_block(&block_lines, &args.contig, &mut *writer, &mut seen)? {
             blocks_written += 1;
         }
+    }
+
+    writer.flush()?;
+    drop(writer);
+    if blocks_written == 0 {
+        let _ = remove_file(&args.output);
+        return Err(format!(
+            "no MAF block in {} has reference contig '{}'; reference contigs found: {}{}",
+            args.input.display(),
+            args.contig,
+            seen.iter().take(12).cloned().collect::<Vec<_>>().join(", "),
+            if seen.len() > 12 { ", ..." } else { "" }
+        )
+        .into());
     }
 
     info!("Finished splitting. Wrote {} blocks for contig '{}'", blocks_written, args.contig);
@@ -1916,9 +1968,13 @@ fn process_split_block(
     lines: &[String],
     target_contig: &str,
     writer: &mut dyn Write,
+    seen: &mut std::collections::BTreeSet<String>,
 ) -> io::Result<bool> {
     // Reusing the existing block_from_lines function
     let record = block_from_lines(lines, 0);
+    if !seen.contains(&record.contig) {
+        seen.insert(record.contig.clone());
+    }
     if record.contig == target_contig {
         writer.write_all(record.text.as_bytes())?;
         return Ok(true);
@@ -2098,9 +2154,10 @@ mod tests {
 /// :param str method: Method to polarize ("parsimony" or "kimura").
 /// :param int nrandom: Number of random starts for model fitting.
 /// :param str output: Output VCF path.
+/// :param int seed: Seed of the random starts (default 1); reruns with the same seed are identical.
 #[pyfunction]
 #[pyo3(name = "polarize")]
-#[pyo3(signature = (maf, vcf, outgroup, method=None, nrandom=10, output=None))]
+#[pyo3(signature = (maf, vcf, outgroup, method=None, nrandom=10, output=None, seed=1))]
 pub fn run_polarize_py(
     maf: String,
     vcf: String,
@@ -2108,20 +2165,31 @@ pub fn run_polarize_py(
     method: Option<String>,
     nrandom: usize,
     output: Option<String>,
+    seed: u64,
 ) -> PyResult<()> {
-    let args = PolarizeArgs {
-        maf: PathBuf::from(maf),
-        vcf: PathBuf::from(vcf),
-        outgroup,
-        method: method.map(|m| match m.as_str() {
+    // An unknown name is an error: it used to fall back to Kimura silently.
+    let method = match method {
+        None => None,
+        Some(m) => Some(match m.to_ascii_lowercase().as_str() {
             "parsimony" => PolarizationMethod::Parsimony,
             "jc" => PolarizationMethod::JC,
             "kimura" => PolarizationMethod::Kimura,
             "r6" => PolarizationMethod::R6,
-            _ => PolarizationMethod::Kimura, // Default
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown method {m:?}; use parsimony, jc, kimura or r6"
+                )));
+            }
         }),
+    };
+    let args = PolarizeArgs {
+        maf: PathBuf::from(maf),
+        vcf: PathBuf::from(vcf),
+        outgroup,
+        method,
         nrandom,
         output: output.map(PathBuf::from),
+        seed,
     };
 
     run_polarize(args).map_err(|e| PyRuntimeError::new_err(e.to_string()))

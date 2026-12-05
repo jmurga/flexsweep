@@ -99,7 +99,10 @@ Polarization methods
        accurate; slowest. Recommended when outgroups are distantly related.
 
 Multiple random starts (``--nrandom``, default 10) are used for model fitting
-to avoid local optima.
+to avoid local optima. The fit is deterministic: the starts use a fixed seed (``--seed``,
+Python ``seed``, default 1) and the site configurations enter the likelihood in a fixed
+order, so reruns on the same input and seed give identical output. In flexsweep 2.0.1 and earlier, reruns could differ in
+the fitted rates and at a few sites near ``p_anc = 0.5``.
 
 
 Requirements
@@ -217,6 +220,9 @@ CLI reference
    * - ``--nrandom INT``
      - 10
      - Number of random starts for model fitting (ignored by ``parsimony``).
+   * - ``--seed INT``
+     - 1
+     - Seed for the random starts. Reruns with the same seed give identical output.
 
 Examples:
 

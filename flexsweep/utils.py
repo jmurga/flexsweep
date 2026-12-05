@@ -1,8 +1,12 @@
+import contextlib
+import functools
 import glob
 import gzip
 import math
 import os
 import re
+import sys
+import warnings
 from collections import defaultdict
 
 import matplotlib.lines as mlines
@@ -2011,10 +2015,42 @@ def _drop_polars_bio_tables() -> None:
             pass
 
 
+@contextlib.contextmanager
+def _quiet_polars_bio():
+    """Silence polars-bio's per-call noise inside rank: the "Coordinate system metadata
+    is missing" warning (the 1-based default it falls back to is what rank uses) and the
+    tqdm "0rows" progress bars.
+
+    tqdm reads TQDM_DISABLE only when it is imported, so the bars are switched off by
+    replacing the ``tqdm`` name in the polars-bio modules for the duration of the call
+    (restored afterwards); a polars-bio release that renames it only brings the bars back.
+    """
+    patched = []
+    for name, mod in list(sys.modules.items()):
+        orig = getattr(mod, "tqdm", None) if name.startswith("polars_bio") else None
+        if callable(orig):
+            patched.append((mod, orig))
+            setattr(mod, "tqdm", functools.partial(orig, disable=True))
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message="Coordinate system metadata is missing"
+            )
+            yield
+    finally:
+        for mod, orig in patched:
+            setattr(mod, "tqdm", orig)
+
+
 def _read_feature_bed(feature_coordinates: str) -> pl.DataFrame:
-    """Read a 5-column feature BED (autosomes only) in the layout rank_probabilities uses."""
-    return (
-        pl.read_csv(
+    """Read a 5-column feature BED (autosomes only) in the layout rank_probabilities uses.
+
+    Chromosome labels may be numeric (``22``) or prefixed (``chr22``); both become
+    ``chr22``. Raises ValueError if the file is not a headerless 5-column tab-separated
+    BED, or if no autosomal feature is left.
+    """
+    try:
+        raw = pl.read_csv(
             feature_coordinates,
             has_header=False,
             separator="\t",
@@ -2026,7 +2062,15 @@ def _read_feature_bed(feature_coordinates: str) -> pl.DataFrame:
                 "strand": pl.Utf8,
             },
         )
-        .select("chr", "start", "end", "strand", "gene_id")
+    except pl.exceptions.PolarsError as e:
+        first = (str(e).strip().splitlines() or [""])[0]  # polars adds hints after it
+        raise ValueError(
+            f"{feature_coordinates}: not a 5-column tab-separated BED without a header "
+            f"(chr, start, end, gene_id, strand): {first}"
+        ) from e
+    df = (
+        raw.select("chr", "start", "end", "strand", "gene_id")
+        .with_columns(pl.col("chr").str.replace(r"^(?i:chr)", ""))
         .filter(pl.col("chr").is_in([str(i) for i in range(1, 23)]))
         .with_columns((pl.lit("chr") + pl.col("chr")).alias("chr"))
         # stable sort: features with the same chromosome and start keep their BED order,
@@ -2034,6 +2078,12 @@ def _read_feature_bed(feature_coordinates: str) -> pl.DataFrame:
         .sort(["chr", "start"], maintain_order=True)
         .with_row_index("gene_order", offset=0)
     )
+    if df.height == 0:
+        raise ValueError(
+            f"{feature_coordinates}: no feature on autosomes 1-22 (first column must "
+            "be 1..22 or chr1..chr22)"
+        )
+    return df
 
 
 def find_prediction_files(
@@ -2185,8 +2235,12 @@ def rank_probabilities(prediction, feature_coordinates, rank_distance=False, k=1
         )
 
     if isinstance(prediction, str):
+        # chr as text: predictions from a VCF with numeric contigs hold 22, not chr22,
+        # which polars would read as an integer column
         df_pred = (
-            pl.read_csv(prediction, has_header=True, separator=",")  # adjust if TSV
+            pl.read_csv(
+                prediction, has_header=True, separator=",", schema_overrides={"chr": pl.Utf8}
+            )
             .select("chr", "start", "end", "prob_sweep")
             .filter(
                 pl.col("chr")
@@ -2210,75 +2264,86 @@ def rank_probabilities(prediction, feature_coordinates, rank_distance=False, k=1
     genes = _to_point_1based_closed(df_genes.rename({"chr": "chr"}), chr_col="chr")
     preds = _to_point_1based_closed(df_pred.rename({"chr": "chr"}), chr_col="chr")
 
-    # polars-bio (0.31) registers each range operation's inputs as session tables
-    # "s1"/"s2" and never drops them: a second operation (overlap below, or the next
-    # call) fails with "The table s1 already exists". Materialize each operation and
-    # drop the tables before the next one.
-    _drop_polars_bio_tables()
-    nearest_raw = nearest(
-        genes,
-        preds,
-        suffixes=("_gene", "_pred"),
-        cols1=["chrom", "start", "end"],
-        cols2=["chrom", "start", "end"],
-        output_type="polars.LazyFrame",
+    shared = set(genes["chrom"].unique().to_list()) & set(
+        preds["chrom"].unique().to_list()
     )
-
-    nearest_raw = nearest_raw.rename(
-        {
-            "gene_id_gene": "gene_id",
-            "strand_gene": "strand",
-            "gene_order_gene": "gene_order",
-            "chrom_gene": "chrom_gene",
-            "start_gene": "start_gene",
-            "end_gene": "end_gene",
-            "distance": "d_min",
-        }
-    ).select(
-        "gene_id",
-        "strand",
-        "gene_order",
-        "chrom_gene",
-        "start_gene",
-        "end_gene",
-        "d_min",
-    )
-
-    gene_windows = (
-        nearest_raw.with_columns(
-            (pl.col("d_min") + 500_000).alias("_radius"),
-            pl.col("start_gene").alias("gene_pos"),
+    if not shared:
+        raise ValueError(
+            "no chromosome is shared by the predictions "
+            f"({sorted(preds['chrom'].unique().to_list())[:5]}) and the features "
+            f"({sorted(genes['chrom'].unique().to_list())[:5]})"
         )
-        .with_columns(
-            (pl.col("gene_pos") - pl.col("_radius")).clip(lower_bound=1).alias("start"),
-            (pl.col("gene_pos") + pl.col("_radius")).alias("end"),
-            pl.col("chrom_gene").alias("chrom"),
+
+    with _quiet_polars_bio():
+        # polars-bio (0.31) registers each range operation's inputs as session tables
+        # "s1"/"s2" and never drops them: a second operation (overlap below, or the next
+        # call) fails with "The table s1 already exists". Materialize each operation and
+        # drop the tables before the next one.
+        _drop_polars_bio_tables()
+        nearest_raw = nearest(
+            genes,
+            preds,
+            suffixes=("_gene", "_pred"),
+            cols1=["chrom", "start", "end"],
+            cols2=["chrom", "start", "end"],
+            output_type="polars.LazyFrame",
         )
-        .select(
-            "chrom",
-            "start",
-            "end",
+
+        nearest_raw = nearest_raw.rename(
+            {
+                "gene_id_gene": "gene_id",
+                "strand_gene": "strand",
+                "gene_order_gene": "gene_order",
+                "chrom_gene": "chrom_gene",
+                "start_gene": "start_gene",
+                "end_gene": "end_gene",
+                "distance": "d_min",
+            }
+        ).select(
             "gene_id",
             "strand",
             "gene_order",
-            "gene_pos",
+            "chrom_gene",
+            "start_gene",
+            "end_gene",
             "d_min",
         )
-    )
 
-    gene_windows = gene_windows.collect()
-    _drop_polars_bio_tables()
-    hits_raw = overlap(
-        gene_windows,
-        preds,
-        suffixes=("_win", "_pred"),
-        cols1=["chrom", "start", "end"],
-        cols2=["chrom", "start", "end"],
-        output_type="polars.LazyFrame",
-    )
-    # hits feeds two aggregations below; collect once so overlap runs once.
-    hits_raw = hits_raw.collect().lazy()
-    _drop_polars_bio_tables()
+        gene_windows = (
+            nearest_raw.with_columns(
+                (pl.col("d_min") + 500_000).alias("_radius"),
+                pl.col("start_gene").alias("gene_pos"),
+            )
+            .with_columns(
+                (pl.col("gene_pos") - pl.col("_radius")).clip(lower_bound=1).alias("start"),
+                (pl.col("gene_pos") + pl.col("_radius")).alias("end"),
+                pl.col("chrom_gene").alias("chrom"),
+            )
+            .select(
+                "chrom",
+                "start",
+                "end",
+                "gene_id",
+                "strand",
+                "gene_order",
+                "gene_pos",
+                "d_min",
+            )
+        )
+
+        gene_windows = gene_windows.collect()
+        _drop_polars_bio_tables()
+        hits_raw = overlap(
+            gene_windows,
+            preds,
+            suffixes=("_win", "_pred"),
+            cols1=["chrom", "start", "end"],
+            cols2=["chrom", "start", "end"],
+            output_type="polars.LazyFrame",
+        )
+        # hits feeds two aggregations below; collect once so overlap runs once.
+        hits_raw = hits_raw.collect().lazy()
+        _drop_polars_bio_tables()
 
     hits = hits_raw.rename(
         {

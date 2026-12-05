@@ -147,6 +147,7 @@ Manhattan plot
 
 .. code-block:: python
 
+    import polars as pl
     from flexsweep.utils import plot_manhattan
 
     # CNN output — plots -log10(1 - prob_sweep) by default
@@ -155,12 +156,14 @@ Manhattan plot
         out="manhattan.png",
     )
 
-    # Custom column — e.g. a scan pvalue column
+    # Custom column, e.g. a scan pvalue column (scan tables name the columns
+    # chr and positions)
+    df = pl.read_csv("results/YRI.ihs.txt", separator="\t")
     plot_manhattan(
         df,
         p_col="ihs_pvalue",
-        chr_col="chrom",
-        pos_col="pos",
+        chr_col="chr",
+        pos_col="positions",
         log_transform=True,
         out="manhattan_ihs.png",
     )
@@ -341,8 +344,9 @@ are returned sorted by score, highest first: for a gene BED, the output is a ran
 gene list.
 
 The ``feature_coordinates`` BED file must have columns ``chr``, ``start``,
-``end``, ``gene_id``, ``strand`` (no header, 0-based). Chromosome labels
-must be numeric (``1``–``22``); the function prepends ``chr`` automatically.
+``end``, ``gene_id``, ``strand`` (no header, 0-based). Chromosome labels may be
+numeric (``22``) or prefixed (``chr22``); only autosomes 1-22 are kept. A BED and a
+prediction file that share no chromosome raise an error.
 
 .. list-table::
    :header-rows: 1

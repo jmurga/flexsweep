@@ -34,6 +34,40 @@ jobs:
       - name: End-to-end CLI smoke test (simulator -> fvs-discoal -> cnn, scan)
         run: uv run pytest tests/test_cli_smoke.py -m slow -q
 
+  # Resolves the dependencies fresh from PyPI, as `pip install flexsweep` does, instead
+  # of installing uv.lock: an upstream release that breaks the package (keras 3.16 with
+  # numpy 1.26.4 broke 2.0.1) fails here before it reaches users.
+  fresh-resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CUDA_VISIBLE_DEVICES: "-1"
+      TF_CPP_MIN_LOG_LEVEL: "2"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the package and pytest without uv.lock
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" . pytest
+          uv pip freeze --python "$RUNNER_TEMP/venv/bin/python"
+
+      # From a copy outside the source tree: pytest from the repo root would import
+      # ./flexsweep, which has no compiled polarize extension.
+      - name: Unit, docs and CLI smoke tests against the installed package
+        run: |
+          set -euo pipefail
+          cp -r tests docs pyproject.toml "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          PATH="$RUNNER_TEMP/venv/bin:$PATH" python -m pytest tests -m "not slow" -q -p no:cacheprovider
+          PATH="$RUNNER_TEMP/venv/bin:$PATH" python -m pytest tests/test_cli_smoke.py -m slow -q -p no:cacheprovider
+
   # Downloads the example inputs from Zenodo (170 MB); run manually.
   example:
     if: github.event_name == 'workflow_dispatch'

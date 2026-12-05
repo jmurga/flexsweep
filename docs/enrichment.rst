@@ -281,7 +281,7 @@ Parameters
 * A matched factor whose average over the genes of interest is zero or negative is
   shifted by a constant, printed in the log, because the tolerance is relative to that
   average.
-* Results of version 2.0.1 and earlier are not reproduced: that version skipped factor 9,
+* Results of releases before 2.0.1 are not reproduced: they skipped factor 9,
   added 2 to factor 28, matched within two-sided limits and mirrored shuffled segments.
 
 

@@ -82,23 +82,19 @@ Options
      - ``output_folder``
      -
      - Folder for the model, plots and predictions (created if missing).
-   * - ``--center``
-     - ``center``
-     - ``0,1.2e6``
-     - Start and end of the simulated locus; must match the feature vectors.
-   * - ``--windows``
-     - ``windows``
-     - ``100000``
-     - Window size (bp) of the feature vectors to use.
-   * - ``--step``
-     - ``step``
-     - ``100000``
-     - Spacing of the window centers (bp).
+   * - ``--center``, ``--windows``, ``--step``
+     - ``center``, ``windows``, ``step``
+     -
+     - Ignored, kept for old scripts (the CLI warns when they are given): the model
+       reads the windows and centers from the ``{stat}_{window}_{center}`` column
+       names.
    * - ``--seed``
      - ``seed``
      - unseeded
      - Seeds Python, NumPy, TensorFlow and the data split. Seeded CPU runs are
-       byte-identical; GPU runs can differ in the last digits.
+       byte-identical. GPU training is not reproducible and differs from CPU
+       training (see :doc:`basic_usage`); GPU and CPU predictions from the same model
+       agree to within 1e-3.
 
 Features are selected by the column names of the parquet (``{stat}_{window}_{center}``),
 so feature vectors with several window sizes or non-uniform centers need no extra

@@ -1,6 +1,7 @@
 import glob
 import math
 import os
+import sys
 import click
 
 
@@ -170,9 +171,45 @@ MAX_MISSING_HELP = (
 )
 
 
-@click.group()
+def _polars_error(e: BaseException) -> bool:
+    """True for a polars exception; polars is not imported just to check."""
+    pl = sys.modules.get("polars")
+    return pl is not None and isinstance(e, pl.exceptions.PolarsError)
+
+
+class _UserErrorGroup(click.Group):
+    """Print expected input errors as one line instead of a traceback.
+
+    A missing, unreadable or misplaced file or folder (OSError: FileNotFoundError,
+    NotADirectoryError, FileExistsError, PermissionError, ...), an invalid value
+    (ValueError), a file polars cannot read as expected (polars errors: wrong format,
+    missing column, duplicate breaks) or a failed external step (RuntimeError: discoal, a
+    stuck enrichment bootstrap) ends the command with "Error: ..." and exit code 1. Set
+    FLEXSWEEP_DEBUG=1 to get the full traceback instead.
+    """
+
+    def invoke(self, ctx):
+        try:
+            return super().invoke(ctx)
+        except (click.exceptions.Exit, click.exceptions.Abort):
+            raise  # --help, ctx.exit() and Ctrl-C: click's own (RuntimeError subclasses)
+        except Exception as e:
+            is_polars = _polars_error(e)
+            if not (is_polars or isinstance(e, (OSError, ValueError, RuntimeError))):
+                raise
+            if os.environ.get("FLEXSWEEP_DEBUG"):
+                raise
+            # polars appends its query plan after the first line
+            msg = (str(e).strip().splitlines() or [""])[0] if is_polars else str(e)
+            raise click.ClickException(
+                f"{type(e).__name__}: {msg}\n(set FLEXSWEEP_DEBUG=1 for the traceback)"
+            ) from e
+
+
+@click.group(cls=_UserErrorGroup)
+@click.version_option(package_name="flexsweep")
 def cli():
-    """CLI for Simulator and CNN."""
+    """Flex-sweep: simulate, build feature vectors, classify sweeps, scan and rank."""
     pass
 
 
@@ -439,21 +476,22 @@ def simulator(
     type=str,
     required=False,
     default=None,
-    help="Comma-separated list of summary statistics to compute, e.g:dind,fay_wu_h,isafe",
+    help="Comma-separated list of summary statistics to compute, e.g. dind,fay_wu_h,isafe",
 )
 @click.option(
     "--nthreads",
     type=int,
-    required=True,
+    required=False,
     default=1,
-    help="Number of thread to parallelize.",
+    show_default=True,
+    help="Number of worker processes.",
 )
 @click.option(
     "--windows",
     type=str,
     required=False,
     default="100000",
-    help="Comma-separated window size(s) in bp, e.g. 20000,50000,100000,200000,500000 (ms). See WINDOWING SCHEMES comment above.",
+    help="Comma-separated window size(s) in bp, e.g. 100000, or 20000,50000,100000,200000,500000 for a multi-scale image.",
 )
 @click.option(
     "--step",
@@ -467,7 +505,7 @@ def simulator(
     type=str,
     required=False,
     default=None,
-    help="Comma-separated center position(s) in bp. Omit for the uniform grid from --step. See WINDOWING SCHEMES comment above.",
+    help="Comma-separated center position(s) in bp. Omit for the uniform grid from --step.",
 )
 @click.option(
     "--locus_length",
@@ -598,7 +636,7 @@ def fvs_discoal(
     type=str,
     required=False,
     default=None,
-    help="Comma-separated list of summary statistics to compute, e.g:dind,fay_wu_h,isafe",
+    help="Comma-separated list of summary statistics to compute, e.g. dind,fay_wu_h,isafe",
 )
 @click.option(
     "--nthreads",
@@ -648,7 +686,7 @@ def fvs_discoal(
     type=float,
     required=False,
     default=0.01,
-    help="Minimun recombination rate simulated",
+    help="Minimum recombination rate (cM/Mb) simulated. Only with --r_bins: windows below it are dropped.",
 )
 @click.option(
     "--r_bins",
@@ -660,7 +698,7 @@ def fvs_discoal(
 @click.option(
     "--suffix",
     type=str,
-    required=True,
+    required=False,
     default=None,
     help="Custom suffix name to save feature vectors",
 )
@@ -846,7 +884,11 @@ def fvs_vcf(
     help=MAP_HELP,
 )
 @click.option(
-    "--bins", type=int, default=10, required=False, help="Recombinations bins"
+    "--bins",
+    type=click.IntRange(min=2),
+    default=10,
+    required=False,
+    help="Number of recombination-rate bins.",
 )
 @click.option(
     "--window_size",
@@ -863,7 +905,7 @@ def fvs_vcf(
     type=float,
     default=0.01,
     required=False,
-    help="Minimun recombination rate (cM/Mb)",
+    help="Minimum recombination rate (cM/Mb)",
 )
 def recombination_bins(vcf_path, recombination_map, bins, window_size, step, min_rate):
     """
@@ -1001,27 +1043,9 @@ def recombination_bins(vcf_path, recombination_map, bins, window_size, step, min
     required=False,
     help="Path to feature vectors from empirical data for prediction.",
 )
-@click.option(
-    "--center",
-    type=str,
-    required=False,
-    default="0,1.2e6",
-    help="Simulated start and end to sliding windows over the regions. Interally using the centers.",
-)
-@click.option(
-    "--windows",
-    type=int,
-    required=False,
-    default=int(1e5),
-    help="Window size to sliding windows over the regions",
-)
-@click.option(
-    "--step",
-    type=int,
-    required=False,
-    default=int(1e5),
-    help="Step size to sliding windows over the regions",
-)
+@click.option("--center", type=str, required=False, default=None, help="Ignored (kept for old scripts): the CNN reads the window/center geometry from the feature-vector column names.")
+@click.option("--windows", type=int, required=False, default=None, help="Ignored (kept for old scripts): the CNN reads the window/center geometry from the feature-vector column names.")
+@click.option("--step", type=int, required=False, default=None, help="Ignored (kept for old scripts): the CNN reads the window/center geometry from the feature-vector column names.")
 @click.option(
     "--output_folder",
     type=str,
@@ -1062,8 +1086,13 @@ def cnn(train_data, predict_data, center, windows, step, output_folder, model, s
 
     os.makedirs(output_folder, exist_ok=True)
 
-    center_list = [int(x) for x in parse_float_list(center)]
-    windows = [windows]
+    if any(v is not None for v in (center, windows, step)):
+        click.secho(
+            "Warning: --center, --windows and --step are ignored; the CNN reads the "
+            "window/center geometry from the feature-vector column names.",
+            fg="yellow",
+            err=True,
+        )
 
     if model is None:
         if not train_data:
@@ -1073,9 +1102,6 @@ def cnn(train_data, predict_data, center, windows, step, output_folder, model, s
         fs_cnn = fs.CNN(
             train_data=train_data,
             output_folder=output_folder,
-            center=center_list,
-            windows=windows,
-            step=step,
             seed=seed,
         )
         fs_cnn.train()
@@ -1092,9 +1118,6 @@ def cnn(train_data, predict_data, center, windows, step, output_folder, model, s
             predict_data=predict_data,
             output_folder=output_folder,
             model=model,
-            center=center_list,
-            windows=windows,
-            step=step,
             seed=seed,
         )
         fs_cnn.predict()
@@ -1113,27 +1136,9 @@ def cnn(train_data, predict_data, center, windows, step, output_folder, model, s
     required=True,
     help="Path to feature vectors from empirical data for prediction.",
 )
-@click.option(
-    "--center",
-    type=str,
-    required=False,
-    default="0,1.2e6",
-    help="Simulated start and end to sliding windows over the regions. Interally using the centers.",
-)
-@click.option(
-    "--windows",
-    type=int,
-    required=False,
-    default=int(1e5),
-    help="Window size to sliding windows over the regions",
-)
-@click.option(
-    "--step",
-    type=int,
-    required=False,
-    default=int(1e5),
-    help="Step size to sliding windows over the regions",
-)
+@click.option("--center", type=str, required=False, default=None, help="Ignored (kept for old scripts): the DANN reads the window/center geometry from the feature-vector column names.")
+@click.option("--windows", type=int, required=False, default=None, help="Ignored (kept for old scripts): the DANN reads the window/center geometry from the feature-vector column names.")
+@click.option("--step", type=int, required=False, default=None, help="Ignored (kept for old scripts): the DANN reads the window/center geometry from the feature-vector column names.")
 @click.option(
     "--target_ratio",
     type=float,
@@ -1212,9 +1217,17 @@ def dann(
 
     \b
     Predict example:
-        flexsweep dann --model ./sims/model.keras --target_data data/empirical.parquet --output_folder results/
+        flexsweep dann --model ./sims/model_da.keras --target_data data/empirical.parquet --output_folder results/
     """
     import flexsweep as fs
+
+    if any(v is not None for v in (center, windows, step)):
+        click.secho(
+            "Warning: --center, --windows and --step are ignored; the DANN reads the "
+            "window/center geometry from the feature-vector column names.",
+            fg="yellow",
+            err=True,
+        )
 
     # The target is predicted per genomic window: fvs-vcf output stores the window as
     # "<contig>:start-end" in `iter`; fvs-discoal output stores a replicate number.
@@ -1233,8 +1246,6 @@ def dann(
 
     os.makedirs(output_folder, exist_ok=True)
 
-    center_list = [int(x) for x in parse_float_list(center)]
-
     if model is None:
         if not source_data:
             raise click.UsageError(
@@ -1244,9 +1255,6 @@ def dann(
             source_data=source_data,
             target_data=target_data,
             output_folder=output_folder,
-            center=center_list,
-            windows=fs.np.asarray([windows]),
-            step=step,
             seed=seed,
         )
         fs_dann.train_da(
@@ -1267,9 +1275,6 @@ def dann(
             target_data=target_data,
             output_folder=output_folder,
             model=model,
-            center=center_list,
-            windows=fs.np.asarray([windows]),
-            step=step,
             seed=seed,
         )
         # predict_da reads predict_data (train_da sets it from target_data)
@@ -1297,7 +1302,7 @@ def dann(
     "--prediction",
     type=str,
     default=None,
-    help="File containing predicted sweep probabilites (single-population mode).",
+    help="File containing predicted sweep probabilities (single-population mode).",
 )
 @click.option(
     "--prediction_dir",
@@ -1322,7 +1327,7 @@ def dann(
     "--feature_coordinates",
     type=str,
     required=True,
-    help="Bed file contaning genomic feature coordinates.",
+    help="BED file with the genomic feature coordinates (chr, start, end, id, strand; no header).",
 )
 @click.option(
     "--output",
@@ -1332,33 +1337,31 @@ def dann(
 )
 def rank(prediction, prediction_dir, populations, pattern, feature_coordinates, output):
     """
-    Rank genomic features by their maximum nearby sweep probability.
+    Rank genomic features by the sweep probability of nearby prediction windows.
 
-    Reads the predictions file and a BED of genomic features, links each
-    feature to the nearest prediction windows on the same chromosome, takes the
-    **maximum** sweep probability among matched windows for that feature, and ranks
-    all features by this value.
+    Each feature takes the sweep probability of the prediction window nearest to its
+    midpoint on the same chromosome; ties are broken by the summed probability of
+    nearby windows, then by distance and BED order. Features are ranked by this value.
 
+    \b
     Two modes:
+      --prediction: one population. Writes <prediction>_rank_<n>.txt (gene_id, rank;
+        tab-separated, no header), where n is the number of features tied at the
+        highest sweep probability.
+      --prediction_dir with --populations: ranks one file per population (found with
+        --pattern) and writes one table to --output: gene_id plus one rank column per
+        population in --populations order, sorted by gene_id, space-separated, no
+        header. This is the --sweep_files input of flexsweep enrichment. Name the
+        output so that the text after its last "_" labels the dataset (e.g.
+        all_ranks_v3rbins), since enrichment reports use it.
 
-    * ``--prediction``: one population. Writes ``<prediction>_rank_<n>.txt``
-      (``gene_id``, ``rank``; tab-separated, no header), where ``n`` is the number of
-      features tied at the highest sweep probability.
-    * ``--prediction_dir`` + ``--populations``: ranks one file per population (found
-      with ``--pattern``) and writes a single table to ``--output``: ``gene_id`` plus one
-      rank column per population in ``--populations`` order, sorted by ``gene_id``,
-      space-separated, no header. This is the ``--sweep_files`` input of
-      ``flexsweep enrichment``. Name the output so that the text after its last ``_``
-      labels the dataset (e.g. ``all_ranks_v3rbins``), since enrichment reports use it.
-
-    Input formats
-    -------------
-    * **prediction**: delimited text (CSV) with at least the columns
-      ``chr``, ``start``, ``end``, ``prob_sweep``. Additional columns (e.g. ``iter``)
-      are ignored for ranking.
-    * **feature_coordinates**: BED-like, tab-separated with no header, columns
-      ``chr``, ``start``, ``end``, identifier (e.g. gene id) and strand.
-      Coordinates are interpreted as 0-based half-open.
+    \b
+    Input formats:
+      prediction: CSV with at least chr, start, end, prob_sweep (other columns are
+        ignored).
+      feature_coordinates: tab-separated BED, no header: chr, start, end, identifier
+        (e.g. gene id), strand; 0-based half-open. Chromosomes 1-22, with or without
+        the "chr" prefix.
 
     \b
     Example usage:
@@ -1368,10 +1371,7 @@ def rank(prediction, prediction_dir, populations, pattern, feature_coordinates, 
             --feature_coordinates genes.bed \\
             --output predictions/all_ranks_v3
 
-    :notes:
-        The ranking and feature-window association are performed by
-        :func:`flexsweep.rank_probabilities`; the multi-population table by
-        :func:`flexsweep.utils.rank_merge`.
+    Python: flexsweep.rank_probabilities and flexsweep.utils.rank_merge.
     """
     import os
 
@@ -1619,16 +1619,14 @@ def enrichment(
     sets. Runs bootstrap control set generation, sweep counting across rank
     thresholds, genome shuffling for a null distribution, and FDR estimation.
 
-    Input files
-    -----------
-    * **sweep_files**: tab- or space-separated, optionally gzipped. First column
-      ``gene_id``; remaining columns are per-population sweep ranks matching
-      ``--populations`` order.
-    * **gene_set**: one case gene id per line (no header); every other gene of
-      the universe (factors ∩ sweep file) is a control candidate.
-    * **factors**: confounding factors TSV (no header); first column ``gene_id``.
-    * **annotation**: BED file (0-based, no header) ``chr``, ``start``, ``end``,
-      ``gene_id``.
+    \b
+    Input files:
+      sweep_files: tab- or space-separated, optionally gzipped. First column gene_id;
+        the other columns are per-population sweep ranks in --populations order.
+      gene_set: one case gene id per line (no header); every other gene of the
+        universe (genes in both the factors and the sweep file) is a control candidate.
+      factors: confounding factors TSV (no header); first column gene_id.
+      annotation: BED file (0-based, no header): chr, start, end, gene_id.
 
     \b
     Example usage:
@@ -1743,7 +1741,7 @@ def enrichment_plot(curves, scopes, facet, ci, title, output_folder):
     """
     Plot enrichment curves from a finished enrichment run, without rerunning it.
 
-    Writes one ``enrichment_curves_<sweep file name>.svg`` per sweep file in the table.
+    Writes one enrichment_curves_<sweep file name>.svg per sweep file in the table.
 
     \b
     Example usage:
@@ -1792,20 +1790,29 @@ def enrichment_plot(curves, scopes, facet, ci, title, output_folder):
 )
 @click.option(
     "--method",
-    type=str,
+    type=click.Choice(["parsimony", "jc", "kimura", "r6"], case_sensitive=False),
     required=True,
-    help="Method to polarize VCF file [possible values: parsimony, jc, kimura, r6]",
+    help="Polarization method.",
 )
 @click.option(
     "--nrandom",
-    type=str,
+    type=click.IntRange(min=1),
     required=False,
     default=10,
-    help="Number of random starts",
+    show_default=True,
+    help="Number of random starts of the model fit.",
 )
-def polarize(maf, vcf, outgroups, method, nrandom):
+@click.option(
+    "--seed",
+    type=click.IntRange(min=0),
+    required=False,
+    default=1,
+    show_default=True,
+    help="Seed for the random starts of the model fit. Reruns with the same seed give identical output.",
+)
+def polarize(maf, vcf, outgroups, method, nrandom, seed):
     """
-    Polarize VCF using rust est-sfs refactor. MAF file anchored to the VCF specie will be used to parse outgroups information.
+    Polarize VCF using rust est-sfs refactor. The MAF must be anchored to the VCF's species; the outgroups are read from it.
     Please cite: https://doi.org/10.1534/genetics.118.301120
 
     Polarization is a streaming merge-join, so both inputs must contain a SINGLE reference
@@ -1827,10 +1834,9 @@ def polarize(maf, vcf, outgroups, method, nrandom):
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
     try:
-        fs.polarize.polarize(maf, vcf, outgroups, method, int(nrandom))
+        fs.polarize.polarize(maf, vcf, outgroups, method, int(nrandom), seed=int(seed))
     except Exception as e:
-        click.secho(f"Error during polarization: {e}", fg="red")
-        raise click.Abort()
+        raise click.ClickException(f"polarization failed: {e}") from e
 
 
 @cli.command(name="split-maf")
@@ -1844,7 +1850,7 @@ def polarize(maf, vcf, outgroups, method, nrandom):
     "--contig",
     type=str,
     required=True,
-    help="Reference contig to extract, e.g: chr22. Must match the VCF's contig name.",
+    help="Reference contig to extract, e.g. chr22. Must match the VCF's contig name.",
 )
 @click.option(
     "--outdir",
@@ -1898,8 +1904,7 @@ def split_maf(maf, contig, outdir, sort, tmp_dir, chunk_bytes):
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
     if not os.path.isfile(maf):
-        click.secho(f"Error: MAF file not found: {maf}", fg="red")
-        raise click.Abort()
+        raise click.ClickException(f"MAF file not found: {maf}")
 
     base_name = os.path.basename(maf).replace(".maf.gz", "").replace(".maf", "")
     out_dir = outdir if outdir is not None else os.path.dirname(maf)
@@ -1936,8 +1941,7 @@ def split_maf(maf, contig, outdir, sort, tmp_dir, chunk_bytes):
             click.echo(f"Splitting MAF for contig: {contig}")
             fs.polarize.maf_split(maf, maf_out, contig)
     except Exception as e:
-        click.secho(f"Error during split-maf: {e}", fg="red")
-        raise click.Abort()
+        raise click.ClickException(f"split-maf failed: {e}") from e
 
     click.secho(f"Wrote {maf_out}", fg="green")
 
@@ -2132,8 +2136,11 @@ def scan(
     hapdaf_o, hapdaf_s, s_ratio, high_freq, and low_freq.
 
     \b
-    Per-SNP stats:    ihs  nsl  isafe  dind  s_ratio  hapdaf_o  hapdaf_s  haf  hscan
-    Window stats:     h12  garud  neutrality  omega  lassi  lassip  raisd  beta  ncd
+    Per-SNP stats:  ihs nsl isafe dind high_freq low_freq s_ratio hapdaf_o hapdaf_s
+                    haf hscan
+    Window stats:   h12 garud lassi lassip raisd tajima_d pi theta_w fay_wu_h zeng_e
+                    achaz_y fuli_f fuli_f_star fuli_d fuli_d_star neutrality omega zns
+                    beta ncd
 
     \b
     Examples:
@@ -2379,6 +2386,7 @@ def example(ctx, output_folder, nthreads, full, num_simulations, seed, steps, ov
 
     n = len(EXAMPLE_STEPS)
     timings = []
+    tsv = os.path.join(out, "timings.tsv")
     for step in todo:
         i = EXAMPLE_STEPS.index(step) + 1
         if is_done(step) and not overwrite:
@@ -2387,20 +2395,31 @@ def example(ctx, output_folder, nthreads, full, num_simulations, seed, steps, ov
         click.secho(f"[{i}/{n}] {step} ...", fg="cyan", bold=True)
         invalidate(step)
         t0 = time.perf_counter()
-        runners[step]()
+        try:
+            runners[step]()
+        except BaseException:
+            if step == "cnn":  # a checkpoint of an unfinished training run
+                for f in ("model.keras", "features.json"):
+                    if os.path.exists(os.path.join(cnn_dir, f)):
+                        os.remove(os.path.join(cnn_dir, f))
+            click.secho(
+                f"[{i}/{n}] {step} failed after {(time.perf_counter() - t0) / 60:.1f} min; "
+                "its outputs are incomplete and the step reruns next time.",
+                fg="red", err=True,
+            )
+            raise
         dt = time.perf_counter() - t0
         open(os.path.join(done_dir, step), "w").close()
         timings.append((step, dt))
-        click.secho(f"[{i}/{n}] {step} done in {dt / 60:.1f} min", fg="green")
-
-    if timings:
-        tsv = os.path.join(out, "timings.tsv")
+        # one row per finished step, so a later failure keeps the earlier times
         new = not os.path.exists(tsv)
         with open(tsv, "a") as fh:
             if new:
                 fh.write("step\tseconds\tregion\tnthreads\tnum_simulations\tseed\n")
-            for step, dt in timings:
-                fh.write(f"{step}\t{dt:.1f}\t{mode}\t{nthreads}\t{num_simulations}\t{seed}\n")
+            fh.write(f"{step}\t{dt:.1f}\t{mode}\t{nthreads}\t{num_simulations}\t{seed}\n")
+        click.secho(f"[{i}/{n}] {step} done in {dt / 60:.1f} min", fg="green")
+
+    if timings:
         total = sum(dt for _, dt in timings)
         click.secho(f"Finished {len(timings)} step(s) in {total / 60:.1f} min ({tsv})", bold=True)
     click.echo(
@@ -2460,14 +2479,15 @@ def example(ctx, output_folder, nthreads, full, num_simulations, seed, steps, ov
     default="scan_plot.svg",
     show_default=True,
     help="Output path; SVG unless the extension says otherwise (.png, .pdf). "
-    "Without --multi, '.{col}' is added per stat; with --split_chr, the chromosome "
-    "name as in the table (e.g. '.SUPER__1', '.chr22').",
+    "With 2+ stats and without --multi, '.{col}' is added per stat (e.g. '.ihs_std'); "
+    "with --split_chr and 2+ chromosomes, the chromosome name as in the table "
+    "(e.g. '.chr22').",
 )
 def scan_plot(stat_files, stat_cols, multi, split_chr, pvalue, top_pct, out_file):
     """Visualize outlier scan results.
 
     \b
-    One figure per stat, all chromosomes (scan_plot.ihs.svg, scan_plot.nsl.svg):
+    One figure per stat, all chromosomes (scan_plot.ihs_std.svg, scan_plot.nsl_std.svg):
         flexsweep scan-plot --stat yri.ihs.txt --stat yri.nsl.txt
     All stats stacked in one figure:
         flexsweep scan-plot --stat yri.ihs.txt --stat yri.nsl.txt --multi

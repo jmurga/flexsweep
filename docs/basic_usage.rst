@@ -130,5 +130,14 @@ GRCh38 (``--recombination_map decode``). You can inspect them directly:
 
 ``--seed`` makes runs reproducible: the simulator stores per-replicate discoal seeds
 in ``params.txt.gz``, and seeded CPU training gives identical predictions. GPU
-training may still differ slightly between runs because some GPU kernels are
-non-deterministic.
+training is not reproducible because some GPU kernels are non-deterministic, and a
+model trained on GPU differs from one trained on CPU with the same seed: on the example
+data, 2% of DANN and 0.6% of CNN predicted classes differed. Predicting with a given
+model agrees between GPU and CPU to within 1e-3.
+
+In Python, import flexsweep before polars (or before any package that imports
+polars). On import, flexsweep limits polars to one thread (``nthreads`` sets the
+number of worker processes instead), and polars reads that setting only when it is
+first loaded. With polars loaded first,
+normalized feature vectors and scan statistics can differ from the CLI output in the
+last digits (up to about 1e-14).

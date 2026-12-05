@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "flexsweep"
-version = "2.0.1"
+version = "2.0.2"
 description = ""
 authors = [{ name = "Jesus Murga-Moreno", email = "murgamoreno@gmail.com" }]
 requires-python = ">=3.12,<3.13"
@@ -27,14 +27,15 @@ dependencies = [
     "numba>=0.60.0,<0.61",
     "demes>=0.2.3,<0.3",
     "tensorflow[and-cuda]==2.18.1",
+    # keras 3.16 assumes numpy >= 2 (Variable.__array__ copy=None fails on the pinned
+    # numpy 1.26.4 in every CNN/DANN train and predict)
+    "keras>=3.5.0,<3.16",
     "pyarrow>=21.0.0,<22",
+    # .to_pandas() in read_demes and the plots; 2.0.1 got it only through ngboost
+    "pandas>=2.2.0,<3",
     "matplotlib>=3.9.2,<4",
     "polars>=1.14.0,<2",
     "polars-bio>=0.20.1,<1",
-    "tbb>=2022.1.0,<2023",
-    "tqdm>=4.67.1,<5",
-    "ngboost>=0.5.0",
-    "pyyaml>=6.0",
 ]
 
 [project.urls]

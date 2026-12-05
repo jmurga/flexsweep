@@ -97,7 +97,7 @@ Then install the Rust toolchain and uv:
 
 The same prerequisites apply to ``pip install flexsweep`` on platforms without a
 published wheel (for example macOS or ARM), because pip then builds from the
-sdist.
+sdist. Only x86-64 Linux is tested.
 
 Clone the repository and build the wheel:
 
@@ -131,17 +131,18 @@ The same wheel can be installed with pip if you prefer:
    `ziglang <https://pypi.org/project/ziglang/>`_, a package that vendors the
    Zig compiler and is declared as a build dependency, so it is resolved
    automatically rather than installed by hand; ``cargo`` still compiles the
-   extension and Zig only acts as the cross-linker. The published wheels are
-   built with:
+   extension and Zig only acts as the cross-linker. The published wheel and sdist
+   are built from a clean clone with:
 
    .. code-block:: bash
 
-       uv run --with 'maturin>=1.5,<2.0' --with ziglang \
-           maturin build --release --zig --compatibility manylinux_2_28 --out dist
+       uvx --with ziglang maturin@1.16.0 build --release --zig --sdist \
+           -i python3.12 --out dist
 
-   The target platform and the Zig linker are already configured under
-   ``[tool.maturin]`` in ``pyproject.toml``, but ``uv build`` overrides them, so
-   redistributable wheels must be built by calling maturin directly.
+   ``uv build`` ignores the ``manylinux_2_28`` target set under ``[tool.maturin]``
+   in ``pyproject.toml``, and maturin applies ``--zig`` only from the command line,
+   so redistributable wheels must be built by calling maturin directly. Older maturin
+   releases leave ``LICENSE`` out of the sdist, which PyPI rejects.
 
 Testing the installation
 ------------------------
